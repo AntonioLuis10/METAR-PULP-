@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AeroWeather METAR/TAF</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:#31333f;font:16px/1.55 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:32px 16px 64px}
+h1{margin:0 0 4px;font-size:clamp(26px,5vw,38px)} h2{font-size:21px;margin:28px 0 8px}
+.sub{color:#777;font-size:14px}
+.box{padding:12px 16px;border-radius:9px;margin:16px 0}
+.warn{background:#fffbe6;color:#8a6500}.ok{background:#e9f8ee;color:#17612f}.err{background:#fdecec;color:#8c1d1d}
+form{display:flex;gap:10px}
+input{flex:1;min-width:0;padding:11px;border:1px solid #d5d7dd;border-radius:8px;font:inherit}
+button{padding:10px 20px;border:0;border-radius:8px;background:#c73848;color:#fff;font:inherit;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:20px}
+@media(max-width:700px){.grid{grid-template-columns:repeat(2,1fr)}}
+.m small{display:block;color:#666}.m b{font-size:23px;font-weight:600}
+pre{background:#f5f6f8;border-radius:9px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.5 ui-monospace,monospace}
+details{margin-top:24px;border:1px solid #e3e5e9;border-radius:9px;padding:10px 16px}
+summary{cursor:pointer}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>✈️ METAR &amp; TAF sintético</h1>
+<div class="sub">Generador meteorológico para localidades sin estación aeronáutica.</div>
+<div class="box warn">Los informes son sintéticos y no oficiales. No deben utilizarse para planificación ni operaciones de vuelo.</div>
+<form id="f"><input id="q" value="Pulpí" placeholder="Ej.: Pulpí, Vera, Cazorla..." aria-label="Municipio o pueblo"><button>Consultar</button></form>
+<div id="msg" class="box" hidden></div>
+<div id="out" hidden>
+  <div class="grid">
+    <div class="m"><small>Viento</small><b id="wind"></b><div>
+      <label><input type="radio" name="u" value="kt" checked style="flex:none"> kt</label>
+      <label><input type="radio" name="u" value="kmh" style="flex:none"> km/h</label></div>
+      <div id="rose"></div></div>
+    <div class="m"><small>Temp. / Rocío</small><b id="temp"></b></div>
+    <div class="m"><small>QNH estimado</small><b id="qnh"></b></div>
+    <div class="m"><small>Nubosidad</small><b id="cloud"></b></div>
+  </div>
+  <h2>Informe METAR sintético</h2><pre id="metar"></pre>
+  <h2>Pronóstico TAF sintético (24 h)</h2><pre id="taf"></pre>
+  <details><summary>📖 Guía de símbolos METAR y TAF</summary>
+  <p><b>1. Cabecera:</b> <code>METAR</code> observación, <code>TAF</code> pronóstico, <code>ZZZZ</code> identificador ficticio, <code>DDHHMMZ</code> día, hora y minutos UTC, <code>AUTO</code> automático (aquí es una etiqueta sintética).</p>
+  <p><b>2. Viento:</b> <code>dddffKT</code> dirección de procedencia y velocidad en nudos, <code>00000KT</code> calma, <code>G</code> racha.</p>
+  <p><b>3. Visibilidad:</b> <code>9999</code> 10 km o más. <code>CAVOK</code> visibilidad de al menos 10 km, sin fenómenos significativos ni nubes operativamente relevantes.</p>
+  <p><b>4. Fenómenos:</b> <code>RA</code> lluvia, <code>DZ</code> llovizna, <code>SN</code> nieve, <code>FG</code> niebla, <code>SH</code> chubascos, <code>TS</code> tormenta, <code>FZ</code> engelante. <code>-</code> ligera, sin signo moderada, <code>+</code> fuerte.</p>
+  <p><b>5. Nubes:</b> <code>FEW</code> escasa, <code>SCT</code> dispersa, <code>BKN</code> fragmentada, <code>OVC</code> cubierta. Los tres dígitos son centenas de pies AGL.</p>
+  <p><b>6. Temperatura y presión:</b> <code>TT/TdTd</code> temperatura y rocío en °C, <code>M</code> negativo, <code>Qxxxx</code> QNH estimado en hPa.</p>
+  <p><b>7. Evolución:</b> <code>TEMPO</code> cambio temporal, <code>PROB30</code> 30-39 %, <code>PROB40</code> 40-49 %. Periodos en día/hora UTC.</p>
+  </details>
+</div>
+<p class="sub">Datos meteorológicos de <a href="https://open-meteo.com/">Open-Meteo.com</a> (CC BY 4.0)</p>
+</main>
+<script>
+const RMK = "RMK SYNTHETIC DATA NON-OFFICIAL NOT FOR OPERATIONAL FLIGHT USE";
+const $ = id => document.getElementById(id);
+const p2 = n => String(n).padStart(2, "0");
+const dh = d => p2(d.getUTCDate()) + p2(d.getUTCHours());
+const WX = {45:"FG",48:"FZFG",51:"-DZ",53:"DZ",55:"+DZ",56:"-FZDZ",57:"+FZDZ",61:"-RA",63:"RA",65:"+RA",66:"-FZRA",67:"+FZRA",71:"-SN",73:"SN",75:"+SN",77:"SG",80:"-SHRA",81:"SHRA",82:"+SHRA",85:"-SHSN",86:"+SHSN",95:"TSRA",96:"+TSRA",99:"TSGR"};
+const wx = c => WX[c] || "";
+const lcl = (t, td) => Math.max(100, Math.floor(Math.max(0, t - td) * 4) * 100);
+const qnh = (p, h) => Math.round(p * Math.pow(1 - 0.0065 * h / 288.15, -5.25588));
+function clouds(c, base) {
+  if (c < 10) return "NSC";
+  const t = String(Math.min(Math.max(Math.floor(base / 100), 1), 999)).padStart(3, "0");
+  return (c <= 25 ? "FEW" : c <= 50 ? "SCT" : c <= 87 ? "BKN" : "OVC") + t;
+}
+function vis(m) {
+  let v = Math.max(0, Math.round(m));
+  if (v >= 10000) return "9999";
+  if (v <= 50) return "0000";
+  const s = v < 800 ? 50 : v < 5000 ? 100 : 1000;
+  return String(Math.floor(v / s) * s).padStart(4, "0");
+}
+function wind(dir, spd, gust) {
+  spd = Math.round(spd ?? 0);
+  if (spd < 1) return "00000KT";
+  const d = (Math.round((dir ?? 0) / 10) * 10) % 360 || 360;
+  gust = Math.round(gust ?? 0);
+  return String(d).padStart(3, "0") + p2(spd) + (gust >= spd + 10 ? "G" + p2(gust) : "") + "KT";
+}
+const tt = x => { const n = Math.round(x); return (n < 0 ? "M" : "") + p2(Math.abs(n)); };
+function buildMetar(data, elev, now) {
+  const c = data.current, v = c.visibility ?? 10000, w = wx(c.weather_code);
+  const base = lcl(c.temperature_2m, c.dew_point_2m), cl = clouds(c.cloud_cover, base);
+  const cavok = v >= 10000 && !w && (cl === "NSC" || base >= 5000) && c.cloud_cover < 50;
+  const body = cavok ? ["CAVOK"] : [vis(v), w, cl].filter(Boolean);
+  return ["METAR", "ZZZZ", dh(now) + p2(now.getUTCMinutes()) + "Z", "AUTO",
+    wind(c.wind_direction_10m, c.wind_speed_10m, c.wind_gusts_10m), ...body,
+    tt(c.temperature_2m) + "/" + tt(c.dew_point_2m),
+    "Q" + String(qnh(c.surface_pressure, elev)).padStart(4, "0"), RMK].join(" ");
+}
+function buildTaf(data, now) {
+  const h = data.hourly, T = h.time.map(t => Date.parse(t + "Z"));
+  const hour = Math.floor(now / 36e5) * 36e5, end = +now + 864e5;
+  let i0 = 0; T.forEach((t, i) => { if (Math.abs(t - hour) < Math.abs(T[i0] - hour)) i0 = i; });
+  const at = (k, i, d) => h[k]?.[i] ?? d;
+  const cl = i => clouds(at("cloud_cover", i, 0), lcl(at("temperature_2m", i, 15), at("dew_point_2m", i, 10)));
+  const lines = [["TAF", "ZZZZ", dh(now) + p2(now.getUTCMinutes()) + "Z", dh(now) + "/" + dh(new Date(end)),
+    wind(at("wind_direction_10m", i0, 0), at("wind_speed_10m", i0, 0), 0),
+    vis(at("visibility", i0, 10000)), wx(at("weather_code", i0, 0)), cl(i0)].filter(Boolean).join(" ")];
+  for (let i = i0 + 3; i < i0 + 24 && i < T.length; i += 3) {
+    const w = wx(at("weather_code", i, 0)), p = at("precipitation_probability", i, 0);
+    if (!w || p < 30) continue;
+    const pre = p < 40 ? "PROB30 " : p < 50 ? "PROB40 " : "";
+    lines.push(`  ${pre}TEMPO ${dh(new Date(T[i]))}/${dh(new Date(Math.min(T[i] + 108e5, end)))} ${vis(at("visibility", i, 10000))} ${w} ${cl(i)}`);
+  }
+  lines.push("  " + RMK);
+  return lines.join("\n");
+}
+function rose(deg) {
+  const n = "N NNE NE ENE E ESE SE SSE S SSO SO OSO O ONO NO NNO".split(" ")[Math.round(deg / 22.5) % 16];
+  return `<svg width="105" height="105" viewBox="0 0 120 120" style="display:block;margin-top:8px">
+  <circle cx="60" cy="60" r="52" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2.5"/>
+  <circle cx="60" cy="60" r="42" fill="none" stroke="#e2e8f0" stroke-dasharray="2 3"/>
+  <g font-size="10" fill="#64748b" text-anchor="middle"><text x="60" y="16" font-weight="bold" fill="#ef4444">N</text><text x="109" y="64">E</text><text x="60" y="111">S</text><text x="12" y="64">O</text></g>
+  <g transform="rotate(${deg},60,60)"><line x1="60" y1="20" x2="60" y2="92" stroke="#0284c7" stroke-width="3" stroke-linecap="round"/><polygon points="60,100 54,86 66,86" fill="#0284c7"/><circle cx="60" cy="20" r="4.5" fill="#ef4444"/></g>
+  <circle cx="60" cy="60" r="3.5" fill="#0f172a"/></svg><small>${Math.round(deg)}° (${n})</small>`;
+}
+async function getJSON(url) {
+  let r;
+  try { r = await fetch(url, {signal: AbortSignal.timeout(15000)}); }
+  catch { throw new Error("No se pudo conectar con Open-Meteo. Revisa tu conexión y vuelve a intentarlo."); }
+  if (r.status === 429) throw new Error("Open-Meteo ha devuelto HTTP 429 (demasiadas peticiones). Espera unos minutos.");
+  if (!r.ok) throw new Error("Error de Open-Meteo: HTTP " + r.status);
+  return r.json();
+}
+const cache = new Map();
+let kt = 0;
+const showWind = () => $("wind").textContent =
+  document.querySelector("[name=u]:checked").value === "kt" ? kt + " kt" : Math.round(kt * 1.852) + " km/h";
+document.querySelectorAll("[name=u]").forEach(e => e.onchange = showWind);
+function show(cls, text) { $("msg").className = "box " + cls; $("msg").textContent = text; $("msg").hidden = false; }
+$("f").onsubmit = async e => {
+  e.preventDefault();
+  const q = $("q").value.trim(), btn = e.target.querySelector("button");
+  $("out").hidden = true;
+  if (!q) return show("err", "Introduce el nombre de una localidad.");
+  btn.disabled = true; show("warn", "Obteniendo datos meteorológicos...");
+  try {
+    let hit = cache.get(q.toLowerCase());
+    if (!hit || Date.now() - hit.t > 6e5) {
+      const g = await getJSON("https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&format=json&name=" + encodeURIComponent(q));
+      const m = g.results?.[0];
+      if (!m) throw new Error(`No se encontró la localidad: "${q}"`);
+      const vars = "temperature_2m,dew_point_2m,weather_code,cloud_cover,visibility,wind_speed_10m,wind_direction_10m,wind_gusts_10m";
+      const data = await getJSON("https://api.open-meteo.com/v1/forecast?" + new URLSearchParams({
+        latitude: m.latitude, longitude: m.longitude, elevation: m.elevation ?? 0,
+        current: vars + ",surface_pressure", hourly: vars + ",precipitation_probability",
+        wind_speed_unit: "kn", forecast_days: 3, timezone: "UTC"}));
+      hit = {t: Date.now(), m, data};
+      cache.set(q.toLowerCase(), hit);
+    }
+    const {m, data} = hit, c = data.current, el = m.elevation ?? 0, now = new Date();
+    $("metar").textContent = buildMetar(data, el, now);
+    $("taf").textContent = buildTaf(data, now);
+    kt = Math.round(c.wind_speed_10m ?? 0); showWind();
+    $("rose").innerHTML = rose(Number(c.wind_direction_10m) || 0);
+    $("temp").textContent = `${Math.round(c.temperature_2m)} °C / ${Math.round(c.dew_point_2m)} °C`;
+    $("qnh").textContent = qnh(c.surface_pressure, el) + " hPa";
+    $("cloud").textContent = c.cloud_cover + " %";
+    show("ok", `📍 ${[m.name, m.admin1].filter(Boolean).join(", ")} (${m.country_code ?? ""}) | Lat: ${m.latitude.toFixed(3)} | Lon: ${m.longitude.toFixed(3)} | Elevación: ${Math.round(el)} m MSL`);
+    $("out").hidden = false;
+  } catch (err) { show("err", err.message); }
+  btn.disabled = false;
+};
+</script>
+</body>
+</html>
