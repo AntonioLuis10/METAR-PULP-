@@ -1,344 +1,492 @@
-import math
+# -*- coding: utf-8 -*-
+
+"""
+Aplicación Streamlit para generar METAR y TAF SINTÉTICOS con Open-Meteo.
+
+AVISO: no son informes oficiales y NO deben utilizarse para operaciones de vuelo.
+"""
+
 import json
+import math
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-import streamlit as st
+from email.utils import parsedate_to_datetime
 
-try:
-    from metar import Metar
-    HAS_METAR_PARSER = True
-except ImportError:
-    HAS_METAR_PARSER = False
+import streamlit as st
 
 PSEUDO_ICAO = "ZZZZ"
 REMARK_SAFETY = "RMK SYNTHETIC DATA NON-OFFICIAL NOT FOR OPERATIONAL FLIGHT USE"
+USER_AGENT = "AeroWeatherWeb/3.0"
 
-# --- FUNCIONES METEOROLÓGICAS Y DE CÁLCULO ---
 
-def resolve_location(city_name: str) -> tuple[float, float, float, str]:
-    """Resuelve la localidad a coordenadas y elevación sobre el nivel del mar."""
-    encoded_name = urllib.parse.quote(city_name)
-    url = f"https://geocoding-api.open-meteo.com/v1/search?name={encoded_name}&count=1&language=es&format=json"
-    req = urllib.request.Request(url, headers={'User-Agent': 'AeroWeatherWeb/2.0'})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode('utf-8'))
-        
-    if not data.get("results"):
-        raise ValueError(f"No se encontró la localidad: '{city_name}'")
-        
-    match = data["results"][0]
-    label = f"{match.get('name')}, {match.get('admin1', '')} ({match.get('country_code', '')})"
-    return match["latitude"], match["longitude"], match.get("elevation", 0.0), label
+# ---------------------------------------------------------------------
+# PETICIONES HTTP Y CONTROL DE ERRORES
+# ---------------------------------------------------------------------
 
-def fetch_open_meteo_dataset(lat: float, lon: float, elevation: float) -> dict:
-    """Descarga variables superficiales y prospectivas de Open-Meteo."""
-    endpoint = "https://api.open-meteo.com/v1/forecast"
+def request_json(url: str, timeout: int = 15, retries: int = 3) -> dict:
+    """Petición HTTP con reintentos ante HTTP 429 y errores 5xx."""
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+
+        except urllib.error.HTTPError as exc:
+            retryable = exc.code == 429 or 500 <= exc.code <= 599
+            if not retryable or attempt == retries - 1:
+                raise
+
+            retry_after = exc.headers.get("Retry-After")
+            wait_seconds = 2 ** (attempt + 1)
+
+            if retry_after:
+                try:
+                    wait_seconds = max(1, int(retry_after))
+                except ValueError:
+                    try:
+                        retry_date = parsedate_to_datetime(retry_after)
+                        wait_seconds = max(
+                            1, (retry_date - datetime.now(timezone.utc)).total_seconds()
+                        )
+                    except Exception:
+                        pass
+
+            time.sleep(min(wait_seconds, 60))
+
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == retries - 1:
+                raise
+            time.sleep(2 ** (attempt + 1))
+
+    raise RuntimeError("No se pudo completar la petición.")
+
+
+# ---------------------------------------------------------------------
+# OBTENCIÓN DE DATOS (CACHE DE 10 MINUTOS)
+# ---------------------------------------------------------------------
+
+@st.cache_data(ttl=600, show_spinner=False)
+def resolve_location(city_name: str):
+    """Resuelve la localidad y devuelve coordenadas, elevación y etiqueta."""
+    encoded_name = urllib.parse.quote(city_name.strip())
     url = (
-        f"{endpoint}?latitude={lat}&longitude={lon}&elevation={elevation}"
-        f"&current=temperature_2m,dew_point_2m,weather_code,cloud_cover,"
-        f"surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility"
-        f"&hourly=temperature_2m,dew_point_2m,weather_code,cloud_cover,"
-        f"visibility,wind_speed_10m,wind_direction_10m,precipitation_probability"
-        f"&wind_speed_unit=kn&forecast_days=2"
+        "https://geocoding-api.open-meteo.com/v1/search"
+        f"?name={encoded_name}&count=1&language=es&format=json"
     )
-    req = urllib.request.Request(url, headers={'User-Agent': 'AeroWeatherWeb/2.0'})
-    with urllib.request.urlopen(req, timeout=15) as response:
-        return json.loads(response.read().decode('utf-8'))
+    data = request_json(url, timeout=10)
+
+    if not data.get("results"):
+        raise ValueError(f"No se encontró la localidad: {city_name!r}")
+
+    match = data["results"][0]
+    label = (
+        f"{match.get('name', city_name)}, "
+        f"{match.get('admin1', '')} ({match.get('country_code', '')})"
+    )
+    return (
+        float(match["latitude"]),
+        float(match["longitude"]),
+        float(match.get("elevation") or 0.0),
+        label,
+    )
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_open_meteo_dataset(lat: float, lon: float, elevation: float):
+    """Descarga datos actuales y previsiones horarias de Open-Meteo."""
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "elevation": elevation,
+        "current": (
+            "temperature_2m,dew_point_2m,weather_code,cloud_cover,"
+            "surface_pressure,pressure_msl,wind_speed_10m,wind_direction_10m,"
+            "wind_gusts_10m,visibility"
+        ),
+        "hourly": (
+            "temperature_2m,dew_point_2m,weather_code,cloud_cover,"
+            "visibility,wind_speed_10m,wind_direction_10m,"
+            "wind_gusts_10m,precipitation_probability"
+        ),
+        "wind_speed_unit": "kn",
+        "forecast_days": 2,
+        "timezone": "UTC",
+    }
+    url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
+    return request_json(url, timeout=20)
+
+
+# ---------------------------------------------------------------------
+# FUNCIONES METEOROLÓGICAS
+# ---------------------------------------------------------------------
 
 def calculate_qnh_doc9837(surface_pressure_hpa: float, elevation_m: float) -> int:
-    """Ajuste altimétrico QNH según ISA (ICAO Doc 9837)."""
+    """Estimación de QNH mediante reducción ISA simplificada."""
     factor = 1.0 - (0.0065 * elevation_m) / 288.15
+    if factor <= 0:
+        raise ValueError("Elevación no válida para calcular QNH.")
     return int(round(surface_pressure_hpa * math.pow(factor, -5.25588)))
 
+
 def estimate_lcl_cloud_base_ft(temperature_c: float, dew_point_c: float) -> int:
-    """Base de condensación convectiva (LCL) en pies AGL según ley de Espy."""
+    """Estimación aproximada de la base LCL en pies AGL."""
     spread = max(0.0, temperature_c - dew_point_c)
     base_feet = spread * 400.0
     return max(100, int(math.floor(base_feet / 100.0) * 100))
 
+
 def map_wmo_to_icao(code: int) -> str:
-    """Traduce código WMO 4677 a descriptor de tiempo presente OACI."""
+    """Correspondencia simplificada de códigos WMO con descriptores METAR."""
     lookup = {
-        45: "FG", 48: "FZFG", 51: "-DZ", 53: "DZ", 55: "+DZ",
-        56: "-FZDZ", 57: "+FZDZ", 61: "-RA", 63: "RA", 65: "+RA",
-        66: "-FZRA", 67: "+FZRA", 71: "-SN", 73: "SN", 75: "+SN",
-        77: "SG", 80: "-SHRA", 81: "SHRA", 82: "+SHRA",
-        85: "-SHSN", 86: "+SHSN", 95: "TSRA", 96: "+TSRA", 99: "TSGR"
+        45: "FG", 48: "FZFG",
+        51: "-DZ", 53: "DZ", 55: "+DZ",
+        56: "-FZDZ", 57: "+FZDZ",
+        61: "-RA", 63: "RA", 65: "+RA",
+        66: "-FZRA", 67: "+FZRA",
+        71: "-SN", 73: "SN", 75: "+SN", 77: "SG",
+        80: "-SHRA", 81: "SHRA", 82: "+SHRA",
+        85: "-SHSN", 86: "+SHSN",
+        95: "TSRA", 96: "+TSRA", 99: "TSGR",
     }
-    return lookup.get(code, "")
+    return lookup.get(int(code), "")
+
 
 def discretize_cloud_layer(coverage_pct: float, base_ft: int) -> str:
-    """Discretiza la cobertura de nubes a octas OACI."""
+    """Convierte cobertura estimada en un grupo de nubosidad aproximado."""
     if coverage_pct < 10:
         return "NSC"
-    tag = f"{min(base_ft // 100, 999):03d}"
+    tag = f"{min(max(base_ft // 100, 1), 999):03d}"
     if coverage_pct <= 25:
         return f"FEW{tag}"
-    elif coverage_pct <= 50:
+    if coverage_pct <= 50:
         return f"SCT{tag}"
-    elif coverage_pct <= 87:
+    if coverage_pct <= 87:
         return f"BKN{tag}"
     return f"OVC{tag}"
 
+
 def format_temperatures(temp_c: float, dew_c: float) -> str:
-    """Formatea TT/Td con prefijo M para negativos."""
-    t_r, td_r = int(round(temp_c)), int(round(dew_c))
-    t_str = f"M{abs(t_r):02d}" if t_r < 0 else f"{t_r:02d}"
-    td_str = f"M{abs(td_r):02d}" if td_r < 0 else f"{td_r:02d}"
+    """Formatea temperatura y punto de rocío."""
+    t_round = int(round(temp_c))
+    td_round = int(round(dew_c))
+    t_str = f"M{abs(t_round):02d}" if t_round < 0 else f"{t_round:02d}"
+    td_str = f"M{abs(td_round):02d}" if td_round < 0 else f"{td_round:02d}"
     return f"{t_str}/{td_str}"
 
+
 def format_visibility(meters: float) -> str:
-    """Formatea la visibilidad en 4 dígitos según normativa OACI."""
-    v = int(round(meters))
-    if v >= 10000:
+    """Discretiza la visibilidad en un grupo de cuatro cifras."""
+    value = max(0, int(round(meters)))
+    if value >= 10000:
         return "9999"
-    elif v <= 50:
+    if value <= 50:
         return "0000"
-    elif v < 800:
-        v = (v // 50) * 50
-    elif v < 5000:
-        v = (v // 100) * 100
+    if value < 800:
+        value = (value // 50) * 50
+    elif value < 5000:
+        value = (value // 100) * 100
     else:
-        v = (v // 1000) * 1000
-    return f"{v:04d}"
+        value = (value // 1000) * 1000
+    return f"{value:04d}"
 
-def get_cardinal(deg: float) -> str:
-    """Calcula el cuadrante cardinal en español."""
-    dirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-            "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO"]
-    idx = int(round(deg / 22.5)) % 16
-    return dirs[idx]
 
-def render_wind_rose_svg(deg: float) -> str:
-    """Genera la rosa de los vientos con brújula y aguja direccional en SVG."""
-    cardinal = get_cardinal(deg)
+def get_cardinal(degrees: float) -> str:
+    """Devuelve el punto cardinal aproximado."""
+    directions = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+        "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO",
+    ]
+    return directions[int(round(degrees / 22.5)) % 16]
+
+
+def render_wind_rose_svg(degrees: float) -> str:
+    """Genera una rosa de los vientos SVG."""
+    cardinal = get_cardinal(degrees)
     return f"""
-    <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; margin-top: 6px;">
-        <svg width="105" height="105" viewBox="0 0 120 120" style="filter: drop-shadow(0 2px 5px rgba(0,0,0,0.12));">
-            <circle cx="60" cy="60" r="52" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2.5" />
-            <circle cx="60" cy="60" r="42" fill="none" stroke="#e2e8f0" stroke-width="1.2" stroke-dasharray="2 3" />
-            <text x="60" y="16" text-anchor="middle" font-size="11" font-weight="bold" fill="#ef4444" font-family="sans-serif">N</text>
-            <text x="109" y="64" text-anchor="middle" font-size="10" font-weight="bold" fill="#64748b" font-family="sans-serif">E</text>
-            <text x="60" y="111" text-anchor="middle" font-size="10" font-weight="bold" fill="#64748b" font-family="sans-serif">S</text>
-            <text x="12" y="64" text-anchor="middle" font-size="10" font-weight="bold" fill="#64748b" font-family="sans-serif">O</text>
-            <g transform="rotate({deg}, 60, 60)">
-                <line x1="60" y1="20" x2="60" y2="92" stroke="#0284c7" stroke-width="3" stroke-linecap="round" />
-                <polygon points="60,100 54,86 66,86" fill="#0284c7" />
-                <circle cx="60" cy="20" r="4.5" fill="#ef4444" />
-            </g>
-            <circle cx="60" cy="60" r="3.5" fill="#0f172a" />
-        </svg>
-        <span style="font-size: 12px; font-weight: 600; color: #475569; margin-top: 4px;">{int(round(deg))}° ({cardinal})</span>
+    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;margin-top:6px;">
+      <svg width="105" height="105" viewBox="0 0 120 120"
+           style="filter:drop-shadow(0 2px 5px rgba(0,0,0,0.12));">
+        <circle cx="60" cy="60" r="52" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2.5"/>
+        <circle cx="60" cy="60" r="42" fill="none" stroke="#e2e8f0" stroke-width="1.2" stroke-dasharray="2 3"/>
+        <text x="60" y="16" text-anchor="middle" font-size="11" font-weight="bold" fill="#ef4444">N</text>
+        <text x="109" y="64" text-anchor="middle" font-size="10" fill="#64748b">E</text>
+        <text x="60" y="111" text-anchor="middle" font-size="10" fill="#64748b">S</text>
+        <text x="12" y="64" text-anchor="middle" font-size="10" fill="#64748b">O</text>
+        <g transform="rotate({degrees}, 60, 60)">
+          <line x1="60" y1="20" x2="60" y2="92" stroke="#0284c7" stroke-width="3" stroke-linecap="round"/>
+          <polygon points="60,100 54,86 66,86" fill="#0284c7"/>
+          <circle cx="60" cy="20" r="4.5" fill="#ef4444"/>
+        </g>
+        <circle cx="60" cy="60" r="3.5" fill="#0f172a"/>
+      </svg>
+      <span style="font-size:12px;font-weight:600;color:#475569;margin-top:4px;">
+        {int(round(degrees))}° ({cardinal})
+      </span>
     </div>
     """
 
+
+# ---------------------------------------------------------------------
+# GENERACIÓN DE METAR Y TAF SINTÉTICOS
+# ---------------------------------------------------------------------
+
 def build_metar(dataset: dict, elevation: float) -> str:
-    """Construye el informe de observación METAR."""
+    """Construye un METAR sintético con los datos actuales."""
     current = dataset["current"]
-    time_stamp = datetime.now(timezone.utc).strftime("%d%H%MZ")
-    
-    wind_dir = int(round(current["wind_direction_10m"] / 10.0) * 10) % 360
-    wind_spd = int(round(current["wind_speed_10m"]))
-    wind_gst = int(round(current.get("wind_gusts_10m", 0)))
-    
-    if wind_spd < 1:
+    timestamp = datetime.now(timezone.utc).strftime("%d%H%MZ")
+
+    wind_dir = int(round(current.get("wind_direction_10m", 0) / 10.0) * 10) % 360
+    wind_speed = int(round(current.get("wind_speed_10m", 0)))
+    wind_gust = int(round(current.get("wind_gusts_10m") or 0))
+
+    if wind_speed < 1:
         wind_block = "00000KT"
-    elif wind_gst >= wind_spd + 10:
-        wind_block = f"{wind_dir:03d}{wind_spd:02d}G{wind_gst:02d}KT"
+    elif wind_gust >= wind_speed + 10:
+        wind_block = f"{wind_dir:03d}{wind_speed:02d}G{wind_gust:02d}KT"
     else:
-        wind_block = f"{wind_dir:03d}{wind_spd:02d}KT"
-        
-    temp_c = current["temperature_2m"]
-    dew_c = current["dew_point_2m"]
-    weather_desc = map_wmo_to_icao(current["weather_code"])
-    cloud_base = estimate_lcl_cloud_base_ft(temp_c, dew_c)
-    cloud_block = discretize_cloud_layer(current["cloud_cover"], cloud_base)
-    vis_meters = current.get("visibility", 10000)
-    vis_block = format_visibility(vis_meters)
-    
+        wind_block = f"{wind_dir:03d}{wind_speed:02d}KT"
+
+    temp = current["temperature_2m"]
+    dew = current["dew_point_2m"]
+    weather = map_wmo_to_icao(current["weather_code"])
+    cloud_base = estimate_lcl_cloud_base_ft(temp, dew)
+    cloud_group = discretize_cloud_layer(current["cloud_cover"], cloud_base)
+    visibility = current.get("visibility") or 10000
+    visibility_group = format_visibility(visibility)
+
     is_cavok = (
-        vis_meters >= 10000 and 
-        weather_desc == "" and 
-        (cloud_block == "NSC" or cloud_base >= 5000) and 
-        current["cloud_cover"] < 50
+        visibility >= 10000
+        and weather == ""
+        and (cloud_group == "NSC" or cloud_base >= 5000)
+        and current["cloud_cover"] < 50
     )
-    qnh_val = calculate_qnh_doc9837(current["surface_pressure"], elevation)
-    temp_block = format_temperatures(temp_c, dew_c)
-    
-    tokens = ["METAR", PSEUDO_ICAO, time_stamp, "AUTO", wind_block]
+
+    qnh = calculate_qnh_doc9837(current["surface_pressure"], elevation)
+    temp_group = format_temperatures(temp, dew)
+
+    tokens = ["METAR", PSEUDO_ICAO, timestamp, "AUTO", wind_block]
     if is_cavok:
         tokens.append("CAVOK")
     else:
-        tokens.append(vis_block)
-        if weather_desc:
-            tokens.append(weather_desc)
-        tokens.append(cloud_block)
-        
-    tokens.extend([temp_block, f"Q{qnh_val:04d}", REMARK_SAFETY])
+        tokens.append(visibility_group)
+        if weather:
+            tokens.append(weather)
+        tokens.append(cloud_group)
+
+    tokens.extend([temp_group, f"Q{qnh:04d}", REMARK_SAFETY])
     return " ".join(tokens)
 
+
 def build_taf(dataset: dict) -> str:
-    """Construye el pronóstico terminal TAF para 24 horas."""
+    """Construye un TAF sintético simplificado para 24 horas."""
     hourly = dataset["hourly"]
-    time_now = datetime.now(timezone.utc)
-    issue_header = time_now.strftime("%d%H%MZ")
-    val_start = time_now.strftime("%d%H")
-    end_time_obj = datetime.fromtimestamp(time_now.timestamp() + 86400, timezone.utc)
-    val_end = end_time_obj.strftime("%d%H")
-    validity_header = f"{val_start}/{val_end}"
-    
-    current_iso_hour = time_now.strftime("%Y-%m-%dT%H:00")
+    now = datetime.now(timezone.utc)
+    issue = now.strftime("%d%H%MZ")
+    start = now.strftime("%d%H")
+    end = datetime.fromtimestamp(now.timestamp() + 86400, timezone.utc).strftime("%d%H")
+
+    times = hourly["time"]
+    current_hour = now.replace(minute=0, second=0, microsecond=0)
+    current_iso = current_hour.strftime("%Y-%m-%dT%H:%M")
+
     try:
-        start_idx = hourly["time"].index(current_iso_hour)
-    except (ValueError, KeyError):
-        start_idx = min(time_now.hour, max(0, len(hourly["time"]) - 25))
-        
-    base_dir = int(round(hourly["wind_direction_10m"][start_idx] / 10.0) * 10) % 360
-    base_spd = int(round(hourly["wind_speed_10m"][start_idx]))
-    base_t = hourly["temperature_2m"][start_idx]
-    base_td = hourly["dew_point_2m"][start_idx]
-    base_lcl = estimate_lcl_cloud_base_ft(base_t, base_td)
-    base_cloud = discretize_cloud_layer(hourly["cloud_cover"][start_idx], base_lcl)
-    base_wx = map_wmo_to_icao(hourly["weather_code"][start_idx])
-    base_vis = format_visibility(hourly.get("visibility", [10000] * len(hourly["time"]))[start_idx])
-    
-    taf_lines = [f"TAF {PSEUDO_ICAO} {issue_header} {validity_header} {base_dir:03d}{base_spd:02d}KT {base_vis}"]
-    if base_wx:
-        taf_lines[0] += f" {base_wx}"
-    taf_lines[0] += f" {base_cloud}"
-    
+        start_idx = times.index(current_iso)
+    except ValueError:
+        start_idx = min(
+            range(len(times)),
+            key=lambda i: abs(
+                datetime.fromisoformat(times[i]).replace(tzinfo=timezone.utc).timestamp()
+                - current_hour.timestamp()
+            ),
+        )
+
+    def at(key, idx, default):
+        values = hourly.get(key)
+        return values[idx] if values is not None and idx < len(values) else default
+
+    base_dir = int(round(at("wind_direction_10m", start_idx, 0) / 10.0) * 10) % 360
+    base_speed = int(round(at("wind_speed_10m", start_idx, 0)))
+    base_temp = at("temperature_2m", start_idx, 15)
+    base_dew = at("dew_point_2m", start_idx, 10)
+    base_cloud = discretize_cloud_layer(
+        at("cloud_cover", start_idx, 0),
+        estimate_lcl_cloud_base_ft(base_temp, base_dew),
+    )
+    base_weather = map_wmo_to_icao(at("weather_code", start_idx, 0))
+    base_vis = format_visibility(at("visibility", start_idx, 10000))
+
+    header = (
+        f"TAF {PSEUDO_ICAO} {issue} {start}/{end} "
+        f"{base_dir:03d}{base_speed:02d}KT {base_vis}"
+    )
+    if base_weather:
+        header += f" {base_weather}"
+    header += f" {base_cloud}"
+    lines = [header]
+
     for offset in range(3, 24, 3):
-        step = start_idx + offset
-        if step >= len(hourly["time"]):
+        idx = start_idx + offset
+        if idx >= len(times):
             break
-        step_dt = datetime.fromisoformat(hourly["time"][step]).replace(tzinfo=timezone.utc)
-        step_end_ts = min(step_dt.timestamp() + 10800, end_time_obj.timestamp())
-        step_end_dt = datetime.fromtimestamp(step_end_ts, timezone.utc)
-        time_span = f"{step_dt.strftime('%d%H')}/{step_end_dt.strftime('%d%H')}"
-        
-        prob_val = hourly.get("precipitation_probability", [0] * len(hourly["time"]))[step]
-        wx_tag = map_wmo_to_icao(hourly["weather_code"][step])
-        
-        if wx_tag != "" and prob_val >= 30:
-            prob_prefix = "PROB30 " if prob_val < 50 else ""
-            h_vis = hourly.get("visibility", [10000] * len(hourly["time"]))[step]
-            vis_repr = format_visibility(h_vis)
-            c_t = hourly["temperature_2m"][step]
-            c_td = hourly["dew_point_2m"][step]
-            c_lcl = estimate_lcl_cloud_base_ft(c_t, c_td)
-            c_cloud = discretize_cloud_layer(hourly["cloud_cover"][step], c_lcl)
-            taf_lines.append(f"  {prob_prefix}TEMPO {time_span} {vis_repr} {wx_tag} {c_cloud}")
-            
-    taf_lines.append(f"  {REMARK_SAFETY}")
-    return "\n".join(taf_lines)
 
-# --- INTERFAZ STREAMLIT ---
+        weather = map_wmo_to_icao(at("weather_code", idx, 0))
+        probability = at("precipitation_probability", idx, 0)
 
-st.set_page_config(page_title="AeroWeather METAR/TAF", page_icon="✈️", layout="centered")
-
-st.title("✈️ METAR & TAF Sintético")
-st.caption("Generador meteorológico aeronáutico para localidades sin aeropuerto.")
-
-col1, col2 = st.columns([3, 1])
-with col1:
-    ciudad = st.text_input("Municipio o pueblo:", value="Pulpí", placeholder="Ej: Pulpí, Vera, Cazorla...")
-with col2:
-    buscar = st.button("Consultar", use_container_width=True, type="primary")
-
-if ciudad:
-    try:
-        with st.spinner("Obteniendo modelos meteorológicos..."):
-            lat, lon, elev, label = resolve_location(ciudad)
-            data = fetch_open_meteo_dataset(lat, lon, elev)
-            metar_txt = build_metar(data, elev)
-            taf_txt = build_taf(data)
-
-        st.success(f"📍 **{label}** | Lat: `{lat:.3f}` | Lon: `{lon:.3f}` | Elev: `{elev:.0f} m MSL`")
-
-        cur = data["current"]
-        wind_speed_kt = int(round(cur["wind_speed_10m"]))
-        wind_dir_deg = float(cur["wind_direction_10m"])
-        temp_rounded = round(cur["temperature_2m"])
-        dew_rounded = round(cur["dew_point_2m"])
-
-        m1, m2, m3, m4 = st.columns(4)
-        
-        with m1:
-            unidad_viento = st.radio(
-                "Unidad",
-                options=["kt", "km/h"],
-                horizontal=True,
-                label_visibility="collapsed"
+        if weather and probability >= 30:
+            dt = datetime.fromisoformat(times[idx]).replace(tzinfo=timezone.utc)
+            dt_end = datetime.fromtimestamp(
+                min(dt.timestamp() + 10800, now.timestamp() + 86400),
+                timezone.utc,
             )
-            if unidad_viento == "km/h":
-                vel_kmh = int(round(wind_speed_kt * 1.852))
-                st.metric("Viento", f"{vel_kmh} km/h")
+            span = f"{dt.strftime('%d%H')}/{dt_end.strftime('%d%H')}"
+            prefix = "PROB30 " if probability < 50 else ""
+            visibility = format_visibility(at("visibility", idx, 10000))
+            temp = at("temperature_2m", idx, 15)
+            dew = at("dew_point_2m", idx, 10)
+            cloud = discretize_cloud_layer(
+                at("cloud_cover", idx, 0),
+                estimate_lcl_cloud_base_ft(temp, dew),
+            )
+            lines.append(f"  {prefix}TEMPO {span} {visibility} {weather} {cloud}")
+
+    lines.append(f"  {REMARK_SAFETY}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------
+# INTERFAZ STREAMLIT
+# ---------------------------------------------------------------------
+
+st.set_page_config(
+    page_title="AeroWeather METAR/TAF",
+    page_icon="✈️",
+    layout="centered",
+)
+
+st.title("✈️ METAR & TAF sintético")
+st.caption("Generador meteorológico para localidades sin estación aeronáutica.")
+
+st.warning(
+    "Los informes son sintéticos y no oficiales. "
+    "No deben utilizarse para planificación ni operaciones de vuelo."
+)
+
+with st.form("weather_query_form"):
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        ciudad = st.text_input(
+            "Municipio o pueblo",
+            value="Pulpí",
+            placeholder="Ej.: Pulpí, Vera, Cazorla...",
+        )
+    with col2:
+        st.write("")
+        st.write("")
+        buscar = st.form_submit_button("Consultar", type="primary", use_container_width=True)
+
+if buscar:
+    if not ciudad.strip():
+        st.error("Introduce el nombre de una localidad.")
+    else:
+        try:
+            with st.spinner("Obteniendo datos meteorológicos..."):
+                lat, lon, elev, label = resolve_location(ciudad)
+                data = fetch_open_meteo_dataset(lat, lon, elev)
+                metar_txt = build_metar(data, elev)
+                taf_txt = build_taf(data)
+
+            st.success(
+                f"📍 **{label}** | Lat: `{lat:.3f}` | Lon: `{lon:.3f}` | "
+                f"Elevación: `{elev:.0f} m MSL`"
+            )
+
+            current = data["current"]
+            wind_speed_kt = int(round(current.get("wind_speed_10m", 0)))
+            wind_dir_deg = float(current.get("wind_direction_10m", 0))
+            temp = round(current["temperature_2m"])
+            dew = round(current["dew_point_2m"])
+            qnh = calculate_qnh_doc9837(current["surface_pressure"], elev)
+
+            m1, m2, m3, m4 = st.columns(4)
+
+            with m1:
+                unit = st.radio(
+                    "Unidad de viento",
+                    options=["kt", "km/h"],
+                    horizontal=True,
+                )
+                if unit == "km/h":
+                    st.metric("Viento", f"{round(wind_speed_kt * 1.852)} km/h")
+                else:
+                    st.metric("Viento", f"{wind_speed_kt} kt")
+                st.markdown(render_wind_rose_svg(wind_dir_deg), unsafe_allow_html=True)
+
+            with m2:
+                st.metric("Temp. / Rocío", f"{temp} °C / {dew} °C")
+
+            with m3:
+                st.metric("QNH estimado", f"{qnh} hPa")
+
+            with m4:
+                st.metric("Nubosidad", f"{current['cloud_cover']} %")
+
+            st.subheader("Informe METAR sintético")
+            st.code(metar_txt, language="text")
+
+            st.subheader("Pronóstico TAF sintético (24 h)")
+            st.code(taf_txt, language="text")
+
+            with st.expander("📖 Guía de símbolos METAR y TAF"):
+                st.markdown("""
+**1. Estructura y cabecera**
+- `METAR`: informe meteorológico de observación.
+- `TAF`: pronóstico de aeródromo.
+- `ZZZZ`: identificador ficticio/no asignado usado aquí para señalar una localidad sintética.
+- `DDHHMMZ`: día, hora y minutos en UTC.
+- `AUTO`: indica observación automática en el formato aeronáutico; en esta aplicación es una etiqueta sintética.
+
+**2. Viento**
+- `dddffKT`: dirección de procedencia en grados y velocidad en nudos.
+- `00000KT`: calma según el criterio simplificado del programa.
+- `G`: racha de viento.
+
+**3. Visibilidad y CAVOK**
+- `9999`: visibilidad igual o superior a 10 km.
+- `CAVOK`: condición que requiere simultáneamente visibilidad de al menos 10 km, ausencia de fenómenos significativos y ausencia de nubes operativamente relevantes según los criterios aplicables.
+
+**4. Fenómenos**
+- `RA`: lluvia; `DZ`: llovizna; `SN`: nieve.
+- `FG`: niebla; `SH`: chubascos; `TS`: tormenta; `FZ`: engelante.
+- `-`: intensidad ligera; sin signo: moderada; `+`: fuerte.
+
+**5. Nubosidad**
+- `FEW`: escasa; `SCT`: dispersa; `BKN`: fragmentada; `OVC`: cubierta.
+- Los tres dígitos siguientes representan centenas de pies AGL en el formato.
+
+**6. Temperatura y presión**
+- `TT/TdTd`: temperatura y punto de rocío en °C.
+- `M`: valor negativo.
+- `Qxxxx`: QNH en hPa; en esta aplicación es una estimación.
+
+**7. Evolución TAF**
+- `TEMPO`: cambio temporal.
+- `PROB30`: probabilidad del 30 al 49 % en esta implementación.
+- Los periodos se expresan en día/hora UTC.
+                """)
+
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                st.error(
+                    "Open-Meteo ha devuelto HTTP 429 (demasiadas peticiones). "
+                    "Espera unos minutos y vuelve a intentarlo. "
+                    "La aplicación ya incluye reintentos y caché."
+                )
             else:
-                st.metric("Viento", f"{wind_speed_kt} kt")
-                
-            st.markdown(render_wind_rose_svg(wind_dir_deg), unsafe_allow_html=True)
-
-        with m2:
-            st.metric("Temp / Rocío", f"{temp_rounded}°C / {dew_rounded}°C")
-
-        with m3:
-            st.metric("QNH", f"{calculate_qnh_doc9837(cur['surface_pressure'], elev)} hPa")
-
-        with m4:
-            st.metric("Nubes", f"{cur['cloud_cover']}%")
-
-        st.subheader("Informe METAR")
-        st.code(metar_txt, language="plaintext")
-
-        st.subheader("Pronóstico TAF (24 Horas)")
-        st.code(taf_txt, language="plaintext")
-
-        # --- LEYENDA Y GUÍA DE SÍMBOLOS AERONÁUTICOS ---
-        with st.expander("📖 Guía y Leyenda de Símbolos OACI (METAR & TAF)", expanded=False):
-            st.markdown("""
-            ### 1. Estructura y Cabecera
-            * **METAR / TAF**: Informe de observación ordinaria / Pronóstico de terminal de aeródromo.
-            * **ZZZZ**: Identificador OACI no asignado (indica estación sintética/local sin aeropuerto).
-            * **`DDHHMMZ`**: Día del mes (`DD`), hora (`HH`) y minutos (`MM`) en horario universal coordinado (**UTC / Zulú**).
-            * **AUTO**: Observación totalmente automatizada sin intervención de un observador humano.
-
-            ### 2. Cinemática del Viento
-            * **`dddffKT`**: Dirección de procedencia en grados verdaderos redondeados a la decena (`ddd`) y velocidad en nudos (`ff`).
-            * **`00000KT`**: Viento en calma (inferior a 1 nudo).
-            * **`...G..KT`**: Racha de viento (*Gust*). Indica la velocidad máxima observada si supera la media en 10 kt o más.
-
-            ### 3. Visibilidad Horizontal y Régimen CAVOK
-            * **`9999`**: Visibilidad horizontal igual o superior a 10 km.
-            * **`0000`**: Visibilidad extrema inferior a 50 metros.
-            * **`CAVOK`** (*Ceiling And Visibility OK*): Sustituye visibilidad, tiempo presente y nubes cuando concurrentemente hay 10 km o más de visibilidad, sin nubes por debajo de 5000 ft sobre el suelo y sin fenómenos significativos.
-
-            ### 4. Fenómenos Meteorológicos y Precipitaciones
-            * **Intensidad**: `-` (Ligera/Débil), *Sin signo* (Moderada), `+` (Fuerte/Severa).
-            * **Descriptores**: `SH` (Chubascos convectivos), `FZ` (Engelante / sobreenfriado), `TS` (Tormenta eléctrica).
-            * **Hidrometeoros**: `RA` (Lluvia), `DZ` (Llovizna), `SN` (Nieve), `SG` (Cinarra o granos de nieve), `GR` (Granizo grueso).
-            * **Litometeoros / Visibilidad reducida**: `FG` (Niebla, visibilidad menor a 1000 m), `BR` (Neblina), `HZ` (Calima).
-            * *Ejemplos combinados*: `-RA` (Lluvia débil), `TSRA` (Tormenta con lluvia), `+SHSN` (Chubasco de nieve fuerte).
-
-            ### 5. Cobertura y Techo de Nubes (Octas)
-            * **NSC**: *Nil Significant Clouds* (sin nubes significativas por debajo de 5000 ft).
-            * **FEW**: Escasa (1 a 2 octas de cielo cubierto).
-            * **SCT**: Dispersa (3 a 4 octas).
-            * **BKN**: Fragmentada (5 a 7 octas). **Constituye legalmente techo de nubes operativo**.
-            * **OVC**: Cubierto total (8 octas).
-            * **Cifras de altitud**: Los 3 dígitos tras el código indican la base en centenares de pies sobre el terreno (**AGL**).  
-              *(Ejemplo: `BKN024` = Techo fragmentado a 2400 ft sobre el suelo).*
-
-            ### 6. Parámetros Termodinámicos y Altimetría
-            * **`TT/TdTd`**: Temperatura ambiental (`TT`) y punto de rocío (`TdTd`) en grados Celsius. La letra `M` indica signo negativo *(ejemplo: `M02/M05` = -2°C / -5°C)*.
-            * **`Qxxxx`**: Presión barométrica **QNH** reducida al nivel del mar bajo la atmósfera ISA expresada en hectopascales (hPa).
-
-            ### 7. Grupos de Evolución en Pronósticos TAF
-            * **`YYG1G1/YYG2G2`**: Periodo de validez (Día/Hora inicio a Día/Hora fin en UTC).
-            * **TEMPO**: Modificaciones transitorias con duración individual inferior a 60 minutos y acumulada menor al 50% del intervalo.
-            * **PROB30 / PROB40**: Probabilidad de ocurrencia del fenómeno del 30% o 40%.
-            * **RMK**: *Remarks* (Observaciones complementarias y advertencia de uso no oficial).
-            """)
-
-    except Exception as e:
-        st.error(f"Error al procesar la solicitud: {e}")
+                st.error(f"Error HTTP {exc.code}: {exc.reason}")
+        except urllib.error.URLError as exc:
+            st.error(f"No se pudo conectar con Open-Meteo: {exc}")
+        except Exception as exc:
+            st.error(f"Error al procesar la solicitud: {exc}")
